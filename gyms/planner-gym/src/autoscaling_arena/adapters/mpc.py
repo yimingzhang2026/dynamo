@@ -42,7 +42,11 @@ from autoscaling_arena.adapters.aggregation import (
     aggregate_queue_depth,
     current_replica_target,
 )
-from autoscaling_arena.adapters.outcome_feedback import GoodnessCurve, OutcomeFeedback
+from autoscaling_arena.adapters.outcome_feedback import (
+    FadingShare,
+    GoodnessCurve,
+    OutcomeFeedback,
+)
 from autoscaling_arena.policy_contracts import (
     FEEDBACK_TELEMETRY_INTERVAL_S,
     POLICY_CONTRACTS,
@@ -132,7 +136,8 @@ class _ArrivalForecaster:
         elif self._level is not None and self.early_sigma:
             # A change too large to be noise is taken at once, before the bin
             # is full: arrivals so far are far outside what the level explains
-            # and differ from it by the given factor.
+            # and differ from it by the given factor. The level starts again
+            # from them.
             expected = self._level * self._acc_time
             rate = self._acc_count / self._acc_time
             if abs(self._acc_count - expected) > max(
@@ -142,15 +147,15 @@ class _ArrivalForecaster:
                 <= rate
                 <= self._level * self.early_factor
             ):
-                self._close_bin()
+                self._close_bin(change=True)
 
-    def _close_bin(self) -> None:
+    def _close_bin(self, change: bool = False) -> None:
         rate = self._acc_count / self._acc_time
         if self._level is None:
             self._level = rate
         else:
             expected = self._level * self._acc_time
-            if abs(self._acc_count - expected) > max(
+            if change or abs(self._acc_count - expected) > max(
                 self.snap_sigma * math.sqrt(max(expected, 1.0)), 5.0
             ):
                 self._level = rate  # change point: a real step, not noise
@@ -219,10 +224,15 @@ class CapacityModel(abc.ABC):
         prefill_parallelism: int = 1,
         decode_parallelism: int = 1,
         max_batched_tokens: int | None = None,
+        prefill_max_batched_tokens: int | None = None,
     ) -> None:
         if prefill_parallelism < 1 or decode_parallelism < 1:
             raise ValueError("attention-DP parallelism must be positive")
         self._max_batched_tokens = max_batched_tokens
+        # A prefill pool has its own engine; an aggregated worker has one.
+        self._prefill_max_batched_tokens = (
+            prefill_max_batched_tokens or max_batched_tokens
+        )
         self._group_pass_cache: dict[tuple, tuple[float, float]] = {}
         self.prefill_parallelism = prefill_parallelism
         self.decode_parallelism = decode_parallelism
@@ -382,7 +392,7 @@ class CapacityModel(abc.ABC):
         kv_hit = min(max(kv_hit or 0.0, 0.0), 0.99)
         ranks = self.prefill_parallelism
         uncached = max(1.0, isl * (1.0 - kv_hit))
-        budget = float(self._max_batched_tokens or 8.0 * uncached)
+        budget = float(self._prefill_max_batched_tokens or 8.0 * uncached)
         longest = self.prefill_ms(budget)
         rate = max(0.0, load_per_worker)
         length = self.prefill_ms(min(budget, uncached))
@@ -427,6 +437,10 @@ class CapacityModel(abc.ABC):
         isl = max(1.0, isl)
         osl = max(1.0, osl)
         kv_hit = min(max(kv_hit or 0.0, 0.0), 0.99)
+        ranks = self.decode_parallelism
+        uncached = max(1.0, isl * (1.0 - kv_hit))
+        budget = float(self._max_batched_tokens or uncached)
+        chunks = max(1.0, math.ceil(uncached / budget))
         key = (
             round(load_per_worker, 2),
             round(isl / 16),
@@ -434,16 +448,13 @@ class CapacityModel(abc.ABC):
             round(kv_hit, 2),
             round(in_flight),
             window,
+            chunks,
         )
         cached = self._group_pass_cache.get(key)
         if cached is not None:
             return cached
         if len(self._group_pass_cache) > 50000:
             self._group_pass_cache.clear()
-        ranks = self.decode_parallelism
-        uncached = max(1.0, isl * (1.0 - kv_hit))
-        budget = float(self._max_batched_tokens or uncached)
-        chunks = max(1.0, math.ceil(uncached / budget))
         chunk_tokens = uncached / chunks
         rate = max(0.0, load_per_worker) * chunks  # prefill chunks per second
         cap = self.saturated_concurrency(isl, osl)
@@ -531,6 +542,7 @@ class AISCapacityModel(CapacityModel):
         max_num_seqs: int | None = None,
         decode_config: Mapping[str, Any] | None = None,
         max_batched_tokens: int | None = None,
+        prefill_max_batched_tokens: int | None = None,
     ) -> None:
         if not config:
             raise ValueError(
@@ -546,6 +558,7 @@ class AISCapacityModel(CapacityModel):
             prefill_parallelism=int(self._config.get("attention_dp", 1)),
             decode_parallelism=int(self._decode_config.get("attention_dp", 1)),
             max_batched_tokens=max_batched_tokens,
+            prefill_max_batched_tokens=prefill_max_batched_tokens,
         )
         self.fallbacks = 0  # AIS points the roofline model had to cover
         self._session = None
@@ -798,6 +811,9 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         # of its interval; its TTFT does not.
         self._good_ttft = GoodnessCurve(width=0.3)
         self._good_itl = GoodnessCurve(width=0.15)
+        # A request of one output token has no ITL: the scorer waives it or
+        # counts it as missed. The ITL curve covers the other requests.
+        self._short_outputs = FadingShare()
         # Multiplies the efficiency weight: above one the controller gives up
         # more good completions for a GPU-second, below one fewer.
         self._rho_scale = rho_scale
@@ -952,8 +968,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                 )
             ):
                 continue
-            at = sample["sampled_at_ms"] / 1000
-            if at < self._hold_until:
+            if sample["interval_start_ms"] / 1000 < self._hold_until:
                 continue
             traffic = sample["traffic"]
             ttft = traffic["avg_ttft_ms"] if traffic["ttft_count"] else None
@@ -976,13 +991,13 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         record holds whatever the fleet was doing, and however long ago the
         requests arrived.
         """
+        self._learned_requests += interval.terminal
         pairs = sample["completion_feedback"]["latency_samples"]
         if not pairs:
             return
         at = sample["sampled_at_ms"] / 1000
         count = len(pairs)
         completed = interval.completed
-        self._learned_requests += interval.terminal
         mean_ttft = sum(ttft for ttft, _ in pairs) / count
         within = sum(ttft <= self._slo_ttft for ttft, _ in pairs) / count
         # A request that ended without completing held no objective.
@@ -990,18 +1005,13 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             mean_ttft / self._slo_ttft, within * completed, interval.terminal, at
         )
         itls = [itl for _, itl in pairs if itl is not None]
+        measured = len(itls) / count * completed
+        self._short_outputs.observe(completed - measured, completed, at)
         if not itls:
             return
-        within = sum(itl <= self._slo_itl for itl in itls)
-        if self._short_output_itl == "fail":
-            share, within = 1.0, within / count
-        else:
-            share, within = len(itls) / count, within / len(itls)
+        within = sum(itl <= self._slo_itl for itl in itls) / len(itls)
         self._good_itl.observe(
-            sum(itls) / len(itls) / self._slo_itl,
-            within * share * completed,
-            share * completed,
-            at,
+            sum(itls) / len(itls) / self._slo_itl, within * measured, measured, at
         )
 
     def initial_tick(self, start_s: float) -> ScheduledTick:
@@ -1093,11 +1103,22 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         """Expected share of good requests at the predicted mean latencies.
 
         A request is good when it holds both objectives; the two shares are
-        learned separately and multiplied.
+        learned separately and multiplied. The ITL share is that of the
+        requests that have an ITL; those of one output token hold it or miss
+        it as the scorer's policy says.
         """
-        return self._good_ttft.fraction(
+        ttft_ok = self._good_ttft.fraction(
             math.exp(self._anchor[0]) * ttft_ms / self._slo_ttft
-        ) * self._good_itl.fraction(math.exp(self._anchor[1]) * itl_ms / self._slo_itl)
+        )
+        itl_ok = self._good_itl.fraction(
+            math.exp(self._anchor[1]) * itl_ms / self._slo_itl
+        )
+        short = self._short_outputs.share
+        if self._short_output_itl == "fail":
+            itl_ok *= 1.0 - short
+        else:
+            itl_ok += short * (1.0 - itl_ok)
+        return ttft_ok * itl_ok
 
     def _margin(self, ttft_ms: float, itl_ms: float) -> float:
         """Predicted latency over its objective, the larger of TTFT and ITL."""
@@ -1147,7 +1168,10 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             return max(need, expected)
         room = self._target_margin * self._down_room
         for n in range(need, expected):
-            if self._plan_margin(n, forecast_hi, queue_depth) <= room:
+            if (
+                self._paid(0, expected - n)
+                and self._plan_margin(n, forecast_hi, queue_depth) <= room
+            ):
                 return n
         return expected
 
@@ -1255,6 +1279,17 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                 abs(prefill) * self._prefill_gpus * self._prefill_drain_s()
                 + abs(decode) * self._gpus_per_worker * self._drain_s()
             )
+        )
+
+    def _paid(self, prefill: int, decode: int) -> bool:
+        """Whether each pool's credit covers the removal of these many of its workers."""
+        return (
+            prefill <= 0
+            or self._book_p.down_credit
+            >= self._switch_price(prefill, 0, self._patience)
+        ) and (
+            decode <= 0
+            or self._book_d.down_credit >= self._switch_price(0, decode, self._patience)
         )
 
     def _update_rho(self, observed_rps: float, queue_depth: int) -> None:
@@ -1436,9 +1471,9 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             )
         book.downsize_ticks = book.downsize_ticks + 1 if saving > 0 else 0
         book.down_credit = max(0.0, book.down_credit + saving / self._plan_steps)
-        can_downsize = book.downsize_ticks >= max(
-            1, self._lag_steps
-        ) and book.down_credit >= self._switch_price(0, 1, self._patience)
+        can_downsize = book.downsize_ticks >= max(1, self._lag_steps) and self._paid(
+            0, 1
+        )
 
         best_cost = float("inf")
         best_action = expected
@@ -1446,8 +1481,12 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         consecutive_worse = 0
 
         for n_replicas in self._warm_start_candidates():
+            if n_replicas > expected and not self._scale_up:
+                continue
             if n_replicas < expected and not (
-                can_downsize and smaller_is_better(n_replicas)
+                can_downsize
+                and self._paid(0, expected - n_replicas)
+                and smaller_is_better(n_replicas)
             ):
                 continue
             cost = self._evaluate_candidate(n_replicas, forecast_rps, queue_depth)
@@ -1698,6 +1737,23 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             offered >= cap_d * dt,
         )
 
+    def _prefill_backlog(self, queue: float, rps: float) -> float:
+        """The measured prefill queue without the requests that wait for a pass.
+
+        Requests that arrive during a pass are prefilled in the next one. They
+        wait without being a backlog, and the first-token time of every fleet
+        holds that wait. Their number is that of the fleet in service, at most
+        the arrivals of one pass, so every pair plans from the same backlog
+        and an overloaded pool keeps all of its queue.
+        """
+        ready = self._book_p.ready
+        if ready < 1:
+            return float(queue)
+        length, wait = self._capacity.prefill_pass(
+            rps / ready, self._isl_now, self._kv_hit_ema
+        )
+        return max(0.0, float(queue) - rps * min(wait, length) / 1000.0)
+
     def _plan_disagg(
         self,
         forecast_rps: list[float],
@@ -1707,8 +1763,8 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
     ) -> list[tuple]:
         """Per-step (backlog_after, ttft_served_ms, served, itl_ms) for the pair.
 
-        ``queues`` is the (prefill, decode) backlog; the reported backlog is
-        their sum.
+        ``queues`` is the (prefill, decode) backlog, the same for every pair;
+        the reported backlog is their sum.
         """
         dt = self._poll_interval_s
         sched_p = self._book_p.schedule(n_p)
@@ -1719,11 +1775,8 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         for k in range(self._plan_steps):
             rps = forecast_rps[min(k, len(forecast_rps) - 1)]
             first_token_ms = self._disagg_first_token_ms(rps, sched_p[k], sched_d[k], k)
-            # Requests on their way through prefill are not a backlog.
-            standing = rps * first_token_ms / 1000.0
-            excess = max(0.0, q_p - standing) if k == 0 else q_p
             q_p, q_d, ttft, served, decode_saturated = self._stage_step(
-                rps, excess, q_d, sched_p[k] * mu_p, sched_d[k] * mu_d, first_token_ms
+                rps, q_p, q_d, sched_p[k] * mu_p, sched_d[k] * mu_d, first_token_ms
             )
             itl = (
                 2.0 * self._slo_itl
@@ -1806,10 +1859,26 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                 )
             ]
         target = self._target_margin
+
+        def guarded(pair: tuple[int, int]) -> bool:
+            """A pool is reduced only with its guard and its price, or in an exchange."""
+            down_p, down_d = pair[0] < current[0], pair[1] < current[1]
+            if not (down_p or down_d):
+                return True
+            if (
+                (can_down_p or not down_p)
+                and (can_down_d or not down_d)
+                and self._paid(current[0] - pair[0], current[1] - pair[1])
+            ):
+                return True
+            return self._reallocation_improves(forecast_hi, queues, pair)
+
         if not (
             current_is_feasible
             and self._pair_margin(forecast_rps, queues, *current) <= target
         ):
+            if current_is_feasible:
+                pairs = [pair for pair in pairs if guarded(pair)]
             margins = {
                 pair: self._pair_margin(forecast_rps, queues, *pair) for pair in pairs
             }
@@ -1824,8 +1893,10 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                 break
             if pair[0] > current[0] or pair[1] > current[1]:
                 continue
-            if (pair[0] < current[0] and not can_down_p) or (
-                pair[1] < current[1] and not can_down_d
+            if (
+                (pair[0] < current[0] and not can_down_p)
+                or (pair[1] < current[1] and not can_down_d)
+                or not self._paid(current[0] - pair[0], current[1] - pair[1])
             ):
                 continue
             if self._pair_margin(forecast_hi, queues, *pair) <= room:
@@ -1844,12 +1915,10 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         first_token_ms = self._disagg_first_token_ms(
             self._load_ema, self._book_p.ready, self._book_d.ready
         )
-        # A pool with no ready worker has no capacity. Requests on their way
-        # through prefill are not a backlog.
-        standing = self._load_ema * first_token_ms / 1000.0
+        # A pool with no ready worker has no capacity.
         _, _, ttft, served, saturated_d = self._stage_step(
             observed_rps,
-            max(0.0, float(queues[0]) - standing),
+            self._prefill_backlog(queues[0], self._load_ema),
             float(queues[1]),
             self._book_p.ready * self._mu_prefill(),
             self._book_d.ready * self._mu_decode(),
@@ -1953,6 +2022,9 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         forecast_rps, forecast_hi = self._forecaster.forecast(
             self._plan_steps, self._poll_interval_s
         )
+        # The plans start from the backlog; the pools' own corrections and the
+        # backlog rule below read the measured queues.
+        queues = (self._prefill_backlog(q_p, self._load_ema), float(q_d))
 
         def gpu_cost(n_p: int, n_d: int) -> int:
             return n_p * self._prefill_gpus + n_d * self._gpus_per_worker
@@ -1995,20 +2067,28 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             book.down_credit = max(0.0, book.down_credit + saving / self._plan_steps)
         can_down_p = self._book_p.downsize_ticks >= max(
             1, self._lag_steps
-        ) and self._book_p.down_credit >= self._switch_price(1, 0, self._patience)
+        ) and self._paid(1, 0)
         can_down_d = self._book_d.downsize_ticks >= max(
             1, self._lag_steps
-        ) and self._book_d.down_credit >= self._switch_price(0, 1, self._patience)
+        ) and self._paid(0, 1)
 
         current = (exp_p, exp_d)
         current_is_feasible = current in self._fleet_targets
         costs = {}
         plans = {}
         for a, b in self._fleet_targets:
+            # A direction that is switched off is not on offer, in an
+            # exchange between the pools either.
+            if current_is_feasible and (
+                (not self._scale_up and (a > exp_p or b > exp_d))
+                or (not self._scale_down and (a < exp_p or b < exp_d))
+            ):
+                continue
             if (a < exp_p or b < exp_d) and current_is_feasible:
                 guarded_downsize = (
                     (a >= exp_p or can_down_p)
                     and (b >= exp_d or can_down_d)
+                    and self._paid(exp_p - a, exp_d - b)
                     and smaller_is_better(a, b)
                 )
                 if not guarded_downsize and not self._reallocation_improves(
