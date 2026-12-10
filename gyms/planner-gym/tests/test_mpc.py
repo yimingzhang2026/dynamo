@@ -1261,6 +1261,131 @@ def test_disaggregated_switches_hold_the_starting_pair(shape):
         assert pair == (3, 3)
 
 
+def test_objective_compares_fleets_from_when_new_workers_are_ready():
+    """A cold start adds GPU time before any gain; that must not hide the gain."""
+    model = _LinearCapacityModel(
+        max_kv_tokens=MAX_KV_TOKENS,
+        max_num_seqs=256,
+        decode_parallelism=8,
+        prefill_parallelism=8,
+        max_batched_tokens=8192,
+    )
+    mpc = _mpc(
+        model,
+        free_changes=False,
+        cold_start_s=30,
+        slo_ttft_ms=2000.0,
+        slo_itl_ms=50.0,
+        max_replicas=12,
+    )
+    mpc._update_rho = lambda *args: None
+    mpc._rho = 100.0
+    # Three workers at 600 rps hold no queue but miss the ITL objective.
+    tick, tick_input = _tick(
+        0.0, rps=600.0, isl=500, osl=200, queue=0, ready=3, expected=3
+    )
+    assert asyncio.run(mpc.tick(tick, tick_input)).scale_to.num_decode > 3
+
+
+def test_objective_compares_pairs_from_when_new_workers_are_ready():
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+        mode="disagg",
+        cold_start_s=30,
+    )
+    mpc._book_p.reconcile(0.0, 1, 1)
+    mpc._book_d.reconcile(0.0, 1, 1)
+    mpc._isl_now, mpc._osl_ema = 8000.0, 40.0
+    mpc._rho = 2.0
+    forecast = [5.4] * mpc._plan_steps
+    queues = (0.0, 0.0)
+    lag = mpc._lag_steps
+    # Until it is ready a second prefill worker only adds GPU time,
+    assert mpc._cost_disagg(forecast, queues, 2, 1) > mpc._cost_disagg(
+        forecast, queues, 1, 1
+    )
+    # and from then on it pays.
+    assert mpc._cost_disagg(forecast, queues, 2, 1, start=lag) < mpc._cost_disagg(
+        forecast, queues, 1, 1, start=lag
+    )
+
+
+def test_latency_hold_runs_from_when_added_workers_join():
+    mpc = _mpc(_LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS), cold_start_s=30)
+    tick, tick_input = _tick(0.0, ready=1, expected=1, **BACKLOG)
+    assert asyncio.run(mpc.tick(tick, tick_input)).scale_to.num_decode > 1
+    assert mpc._hold_until == pytest.approx(30.0 + mpc._residence_s())
+
+
+def test_hit_rate_starts_from_its_first_observation():
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+        scale_up=False,
+        scale_down=False,
+    )
+    tick, tick_input = _tick(
+        0.0, rps=3.0, isl=8000, osl=40, queue=0, ready=2, expected=2
+    )
+    tick_input.traffic.kv_hit_rate = 0.8
+    asyncio.run(mpc.tick(tick, tick_input))
+    assert mpc._kv_hit_ema == pytest.approx(0.8)
+
+
+def test_target_margin_judges_a_larger_fleet_from_when_its_workers_are_ready():
+    """Until the cold start is over a larger fleet runs as the current one."""
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+        cold_start_s=30,
+        target_margin=1.0,
+    )
+    mpc._isl_now, mpc._osl_ema = 8000.0, 40.0
+    forecast = [5.4] * mpc._plan_steps
+    mpc._book_d.reconcile(0.0, ready=1, expected=1)
+    mpc._current_replicas = 1
+    lag = mpc._lag_steps
+    # No order changes what the one worker misses during the cold start,
+    assert all(mpc._plan_margin(n, forecast, 0) > 1.0 for n in range(1, 9))
+    # so the fleet is the smallest that holds the target once it is ready.
+    need = next(n for n in range(1, 9) if mpc._plan_margin(n, forecast, 0, lag) <= 1.0)
+    assert 1 < need < 8
+    assert mpc._target_action(forecast, forecast, 0, 1, False) == need
+    # A target no fleet reaches takes the smallest that comes as close as any.
+    mpc._target_margin = 0.001
+    mpc._book_d.reconcile(0.0, ready=2, expected=2)
+    mpc._current_replicas = 2
+    idle = [0.0] * mpc._plan_steps
+    assert mpc._target_action(idle, idle, 0, 2, False) == 2
+
+
+def test_target_pair_judges_a_larger_pair_from_when_its_workers_are_ready():
+    mpc = _mpc(
+        _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),
+        mode="disagg",
+        cold_start_s=30,
+        target_margin=1.0,
+    )
+    mpc._book_p.reconcile(0.0, 1, 1)
+    mpc._book_d.reconcile(0.0, 1, 1)
+    mpc._isl_now, mpc._osl_ema = 8000.0, 40.0
+    forecast = [5.4] * mpc._plan_steps
+    queues = (0.0, 0.0)
+    lag = mpc._lag_steps
+
+    def gpus(pair):
+        return pair[0] * mpc._prefill_gpus + pair[1] * mpc._gpus_per_worker
+
+    taken = mpc._target_pair(forecast, forecast, queues, (1, 1), True, False, False)
+    # Every pair misses the target while the cold start lasts.
+    assert mpc._pair_margin(forecast, queues, *taken) > 1.0
+    # The pair taken holds it from then on, and no cheaper one does.
+    assert mpc._pair_margin(forecast, queues, *taken, start=lag) <= 1.0
+    assert all(
+        mpc._pair_margin(forecast, queues, *pair, start=lag) > 1.0
+        for pair in mpc._fleet_targets
+        if gpus(pair) < gpus(taken)
+    )
+
+
 def test_target_margin_takes_the_smallest_fleet_that_holds_the_target():
     mpc = _mpc(
         _LinearCapacityModel(max_kv_tokens=MAX_KV_TOKENS),

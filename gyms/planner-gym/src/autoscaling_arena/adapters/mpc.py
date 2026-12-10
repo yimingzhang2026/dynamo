@@ -917,6 +917,7 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         self._osl_ema: float = 128.0
         self._osl_seen = False
         self._kv_hit_ema: float = 0.0
+        self._kv_hit_seen = False
         # The online bias compares each tick with the one before it.
         self._prev_inflight: float | None = None
         self._prev_queue: int = 0
@@ -1149,13 +1150,19 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         )
 
     def _plan_margin(
-        self, n_replicas: int, forecast_rps: list[float], queue_depth: float
+        self,
+        n_replicas: int,
+        forecast_rps: list[float],
+        queue_depth: float,
+        start: int = 0,
     ) -> float:
-        """Largest margin of the aggregated fleet ``n_replicas`` over the horizon."""
+        """Largest margin of the aggregated fleet ``n_replicas`` from step ``start`` on."""
         worst = 0.0
         for k, (_, _, _, n_active, ttft_served, saturated) in enumerate(
             self._queue_plan(forecast_rps, queue_depth, n_replicas)
         ):
+            if k < start:
+                continue
             rps = forecast_rps[min(k, len(forecast_rps) - 1)]
             worst = max(
                 worst,
@@ -1175,14 +1182,25 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
     ) -> int:
         """The smallest fleet that holds the target margin.
 
-        A larger fleet is taken as soon as the plan needs it. A smaller one
-        must hold the target with room to spare under the upper forecast.
+        A larger fleet is taken as soon as the plan needs it. Workers ordered
+        now are ready after the cold start, and until then such a fleet runs
+        as the current one: what the plan misses there no order can change,
+        so a fleet that keeps or adds workers is judged from the step they
+        can be ready. A smaller one acts at once and must hold the target
+        with room to spare under the upper forecast.
         """
-        need = self._max_replicas
+        margins = {}
+        need = None
         for n in range(self._min_replicas, self._max_replicas + 1):
-            if self._plan_margin(n, forecast_rps, queue_depth) <= self._target_margin:
+            start = self._lag_steps if n >= expected else 0
+            margins[n] = self._plan_margin(n, forecast_rps, queue_depth, start)
+            if margins[n] <= self._target_margin:
                 need = n
                 break
+        if need is None:
+            # No fleet holds the target: the smallest that comes as close as any.
+            closest = min(margins.values()) * (1.0 + 1e-6)
+            need = min(n for n, margin in margins.items() if margin <= closest)
         if not self._scale_up:
             need = min(need, expected)
         if need >= expected or not can_downsize:
@@ -1247,18 +1265,27 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         )
 
     def _evaluate_candidate(
-        self, n_replicas: int, forecast_rps: list[float], queue_depth: float
+        self,
+        n_replicas: int,
+        forecast_rps: list[float],
+        queue_depth: float,
+        start: int = 0,
     ) -> float:
-        """Negative Dinkelbach surrogate: -(good completions - rho * GPU-seconds)."""
+        """Negative Dinkelbach surrogate: -(good completions - rho * GPU-seconds).
+
+        Over the plan from step ``start`` on.
+        """
         dt = self._poll_interval_s
         total = 0.0
         for k, (_, _, served, n_active, ttft_served, saturated) in enumerate(
             self._queue_plan(forecast_rps, queue_depth, n_replicas)
         ):
+            if k < start:
+                continue
             rps = forecast_rps[min(k, len(forecast_rps) - 1)]
             itl = self._step_itl_ms(rps, n_active, saturated, k)
             total += served * self._good_fraction(ttft_served, itl)
-            # Provisioned count is charged from step 0, starting workers included.
+            # The provisioned count is charged, starting workers included.
             total -= self._rho * n_replicas * self._gpus_per_worker * dt
         cost = -total
         delta = n_replicas - self._current_replicas
@@ -1496,6 +1523,10 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             0, 1
         )
 
+        # Workers ordered now are ready after the cold start, and until then
+        # the plan is the current fleet's whatever is ordered: the fleets are
+        # compared from that step on. A reduction has passed its guards over
+        # the whole plan.
         best_cost = float("inf")
         best_action = expected
         current_cost = None
@@ -1510,7 +1541,9 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                 and smaller_is_better(n_replicas)
             ):
                 continue
-            cost = self._evaluate_candidate(n_replicas, forecast_rps, queue_depth)
+            cost = self._evaluate_candidate(
+                n_replicas, forecast_rps, queue_depth, self._lag_steps
+            )
             if n_replicas == expected:
                 current_cost = cost
             if cost < best_cost:
@@ -1536,7 +1569,9 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         if best_action != expected:
             book.downsize_ticks = 0
             book.down_credit = 0.0
-            self._hold_until = t_s + self._residence_s()
+            # Added workers join the fleet in service after the cold start.
+            joins = self._cold_start_s if best_action > expected else 0.0
+            self._hold_until = t_s + joins + self._residence_s()
         book.book(t_s, best_action)
         self._current_replicas = best_action
         return self._effects(t_s, None, best_action)
@@ -1568,9 +1603,13 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                     )
                     self._osl_seen = True
                 if traffic.kv_hit_rate is not None:
-                    self._kv_hit_ema = (1 - a) * self._kv_hit_ema + a * float(
-                        traffic.kv_hit_rate
+                    hit = float(traffic.kv_hit_rate)
+                    self._kv_hit_ema = (
+                        hit
+                        if not self._kv_hit_seen
+                        else (1 - a) * self._kv_hit_ema + a * hit
                     )
+                    self._kv_hit_seen = True
         self._isl_now = self._isl_ema if self._isl_ema is not None else observed_isl
         return observed_rps
 
@@ -1821,13 +1860,15 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         n_p: int,
         n_d: int,
         plan: list[tuple] | None = None,
+        start: int = 0,
     ) -> float:
+        """The pair's cost over the plan from step ``start`` on."""
         dt = self._poll_interval_s
         gpu = n_p * self._prefill_gpus + n_d * self._gpus_per_worker
         total = 0.0
         if plan is None:
             plan = self._plan_disagg(forecast_rps, queues, n_p, n_d)
-        for _, ttft, served, itl in plan:
+        for _, ttft, served, itl in plan[start:]:
             total += served * self._good_fraction(ttft, itl) - self._rho * gpu * dt
         cost = -total
         prefill_second = self._rho * self._prefill_gpus
@@ -1843,13 +1884,16 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         return cost
 
     def _pair_margin(
-        self, forecast_rps: list[float], queues: tuple[float, float], n_p: int, n_d: int
+        self,
+        forecast_rps: list[float],
+        queues: tuple[float, float],
+        n_p: int,
+        n_d: int,
+        start: int = 0,
     ) -> float:
-        """Largest margin of the pair over the horizon."""
-        return max(
-            self._margin(ttft, itl)
-            for _, ttft, _, itl in self._plan_disagg(forecast_rps, queues, n_p, n_d)
-        )
+        """Largest margin of the pair from step ``start`` of the plan on."""
+        plan = self._plan_disagg(forecast_rps, queues, n_p, n_d)
+        return max(self._margin(ttft, itl) for _, ttft, _, itl in plan[start:])
 
     def _target_pair(
         self,
@@ -1904,13 +1948,26 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         ):
             if current_is_feasible:
                 pairs = [pair for pair in pairs if guarded(pair)]
+            # Workers ordered now are ready after the cold start: a pair that
+            # reduces no pool is judged from then on, one that does at once.
             margins = {
-                pair: self._pair_margin(forecast_rps, queues, *pair) for pair in pairs
+                pair: self._pair_margin(
+                    forecast_rps,
+                    queues,
+                    *pair,
+                    start=(
+                        self._lag_steps
+                        if pair[0] >= current[0] and pair[1] >= current[1]
+                        else 0
+                    ),
+                )
+                for pair in pairs
             }
             for pair in pairs:
                 if margins[pair] <= target:
                     return pair
-            return min(pairs, key=lambda pair: (margins[pair], gpus(pair)))
+            closest = min(margins.values()) * (1.0 + 1e-6)
+            return next(pair for pair in pairs if margins[pair] <= closest)
         room = target * self._down_room
         for pair in pairs:
             if gpus(pair) >= gpus(current):
@@ -2119,9 +2176,11 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
                     forecast_hi, queues, (a, b)
                 ):
                     continue
+            # As in aggregated mode, the pairs are compared from the step at
+            # which workers ordered now are ready.
             plans[a, b] = self._plan_disagg(forecast_rps, queues, a, b)
             costs[a, b] = self._cost_disagg(
-                forecast_rps, queues, a, b, plan=plans[a, b]
+                forecast_rps, queues, a, b, plan=plans[a, b], start=self._lag_steps
             )
         best = min(costs, key=costs.__getitem__)
         best_cost = costs[best]
@@ -2146,7 +2205,11 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
             if best not in plans:
                 plans[best] = self._plan_disagg(forecast_rps, queues, *best)
                 costs[best] = self._cost_disagg(
-                    forecast_rps, queues, *best, plan=plans[best]
+                    forecast_rps,
+                    queues,
+                    *best,
+                    plan=plans[best],
+                    start=self._lag_steps,
                 )
 
         # Choose a whole feasible pair. Independent per-pool floors can create
@@ -2182,7 +2245,8 @@ class MPCAutoscaler(_NoopRegressionBootstrap):
         if n_d != exp_d:
             self._book_d.downsize_ticks = 0
         if (n_p, n_d) != (exp_p, exp_d):
-            self._hold_until = t_s + self._residence_s()
+            joins = self._cold_start_s if n_p > exp_p or n_d > exp_d else 0.0
+            self._hold_until = t_s + joins + self._residence_s()
         if n_p != exp_p:
             self._book_p.down_credit = 0.0
         if n_d != exp_d:
